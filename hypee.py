@@ -1,20 +1,28 @@
 import argparse
+import asyncio
 import ctypes
+import datetime
 import io
 import json
 import math
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import webbrowser
 from collections import deque
 from pathlib import Path
 
+import av
+import edge_tts
 import mss
 import numpy as np
+import psutil
+import pyperclip
 import sounddevice as sd
 from faster_whisper import WhisperModel
 from google import genai
@@ -27,6 +35,7 @@ from PySide6.QtGui import (
     QFont,
     QFontDatabase,
     QFontMetrics,
+    QIcon,
     QPainter,
     QPainterPath,
     QPen,
@@ -40,6 +49,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -107,7 +117,22 @@ PTT_KEYS: dict[str, tuple[str, keyboard.Key]] = {
 }
 LABEL_TO_PTT = {label: key_id for key_id, (label, _) in PTT_KEYS.items()}
 
-GEMINI_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro")
+TTS_VOICES: dict[str, str] = {
+    "en-US-AndrewNeural": "Andrew (US Male)",
+    "en-US-AriaNeural": "Aria (US Female)",
+    "en-GB-RyanNeural": "Ryan (UK Male)",
+    "en-IN-PrabhatNeural": "Prabhat (IN Male)",
+    "en-IN-NeerjaNeural": "Neerja (IN Female)",
+}
+LABEL_TO_TTS_VOICE = {label: voice_id for voice_id, label in TTS_VOICES.items()}
+
+GEMINI_MODELS = (
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+)
 WHISPER_MODELS = ("base.en", "tiny.en", "small.en")
 
 IGNORED_PHRASES = {
@@ -134,41 +159,56 @@ DEFAULT_CONFIG: dict = {
     "mic_sensitivity": "medium",
     "wake_word": "",
     "ptt_key": "ctrl_r",
-    "dry_run": True,
+    "voice_replies": True,
+    "tts_voice": "en-US-AndrewNeural",
+    "dry_run": False,
     "max_steps": 6,
 }
 
-SYSTEM_PROMPT = """You are a precise, minimal Windows desktop assistant.
-Execute ONLY what the user explicitly asked for—nothing extra.
-Output ONLY plain-text commands, one per line. Do not explain, number, or use markdown fences.
+BLOCKED_SUBSTRINGS = ("rm -rf", "sudo ", "mkfs", "format ", "del /f", "shutdown", "rd /s")
 
-Coordinates use a 0-1000 normalized grid (0,0 is top-left; 1000,1000 is bottom-right).
+APP_ALIASES: dict[str, str] = {
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "edge": "msedge",
+    "microsoft edge": "msedge",
+    "notepad": "notepad.exe",
+    "calculator": "calc.exe",
+    "calc": "calc.exe",
+    "paint": "mspaint.exe",
+    "file explorer": "explorer.exe",
+    "explorer": "explorer.exe",
+    "task manager": "taskmgr.exe",
+    "settings": "ms-settings:",
+    "terminal": "wt.exe",
+    "command prompt": "cmd.exe",
+    "powershell": "powershell.exe",
+    "vs code": "visual studio code",
+    "vscode": "visual studio code",
+    "code": "visual studio code",
+    "word": "winword",
+    "excel": "excel",
+    "powerpoint": "powerpnt",
+    "whatsapp": "whatsapp:",
+    "spotify": "spotify:",
+    "youtube": "https://www.youtube.com",
+    "gmail": "https://mail.google.com",
+    "github": "https://github.com",
+    "google": "https://www.google.com",
+    "chatgpt": "https://chatgpt.com",
+    "gemini": "https://gemini.google.com",
+}
 
-Allowed commands:
-click X Y
-double_click X Y
-type TEXT
-press KEY
-hotkey KEY1 KEY2
-scroll AMOUNT
-wait SECONDS
-done
+SYSTEM_PROMPT = """You are Hypee, a sharp, fast Windows desktop AI assistant.
+You have real OS tools—prefer calling them directly over simulating mouse clicks.
 
-STRICT RULES:
-1. Do ONLY the exact task requested. Never add extra clicks, never click to focus a window you just opened, and never do follow-up actions the user did not ask for.
-2. Prefer Windows keyboard shortcuts over mouse clicks. To open an app, output:
-   hotkey win r
-   wait 0.4
-   type appname
-   press enter
-   done
-3. If your commands finish the user's request (opening an app, pressing a shortcut, scrolling, typing), ALWAYS put `done` on the last line so execution stops immediately in 1 step.
-4. NEVER repeat a command or re-open an app already listed in Recent actions.
-5. Only use `click X Y` when the user explicitly asks to click a specific visible button, link, or field. Never guess coordinates or click empty space.
-6. If the requested action is already complete on screen, output ONLY:
-   done"""
-
-BLOCKED_SUBSTRINGS = ("rm -rf", "sudo ", "mkfs", "format ", "del /f", "shutdown")
+RULES:
+1. For opening apps or websites, ALWAYS call `open_app_or_url` directly (never use Win+R).
+2. For volume, screen brightness, media playback, clipboard, battery/CPU/RAM/time, file lookups, or web searches, call the matching tool directly—do NOT call `inspect_screen`.
+3. Only call `inspect_screen` when the user asks about what is currently on their screen (e.g., an error message, code, webpage summary) OR when you must locate a visible UI button/field before calling `ui_action`.
+4. Only use `ui_action` (click/double_click/type/press/hotkey/scroll) when no dedicated OS tool can do the job.
+5. Never take destructive actions (deleting files, shutting down, sending messages/emails without confirmation). If unsure, ask the user briefly instead.
+6. Your final text response will be spoken aloud via TTS. Keep it natural, crisp, and brief (1 to 2 short sentences unless the user asks for a detailed explanation). Never use Markdown formatting, bullet symbols, asterisks, or backticks in your final reply."""
 
 
 def get_pyautogui():
@@ -195,9 +235,31 @@ def get_config_path() -> Path:
     return get_app_data_dir() / "config.json"
 
 
+def resource_path(filename: str) -> Path:
+    """Finds bundled assets whether running from source or a PyInstaller build."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / filename)
+    candidates.append(Path(sys.executable).resolve().parent / filename)
+    candidates.append(Path(__file__).resolve().parent / filename)
+    for path in candidates:
+        if path.exists():
+            return path
+    return candidates[-1]
+
+
+def load_app_icon() -> QIcon:
+    icon_file = resource_path("hypee.ico")
+    if icon_file.exists():
+        return QIcon(str(icon_file))
+    return QIcon()
+
+
 def resolve_bebas_font() -> str:
     """Loads Bebas Neue from ./fonts, system fonts, or auto-caches it once from Google Fonts."""
     search_dirs = [
+        resource_path("fonts"),
         Path(__file__).resolve().parent / "fonts",
         get_app_data_dir() / "fonts",
     ]
@@ -290,6 +352,8 @@ def load_config() -> dict:
         cfg["listen_mode"] = DEFAULT_CONFIG["listen_mode"]
     if cfg["mic_sensitivity"] not in MIC_SENSITIVITIES:
         cfg["mic_sensitivity"] = DEFAULT_CONFIG["mic_sensitivity"]
+    if cfg["tts_voice"] not in TTS_VOICES:
+        cfg["tts_voice"] = DEFAULT_CONFIG["tts_voice"]
     return cfg
 
 
@@ -298,6 +362,717 @@ def save_config(cfg: dict) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     return path
+
+
+# ---------------------------------------------------------------------------
+# Free Voice Reply Engine (edge-tts -> PyAV -> sounddevice, + Windows SAPI fallback)
+# ---------------------------------------------------------------------------
+
+
+def clean_speech_text(text: str) -> str:
+    """Strips markdown symbols so spoken replies sound natural."""
+    cleaned = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"[*_`#>~|]", "", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:420]
+
+
+class VoiceSpeaker:
+    """Free neural TTS using edge-tts + PyAV decoding, with offline Windows SAPI fallback."""
+
+    def __init__(self):
+        self._active_proc: subprocess.Popen | None = None
+
+    def stop(self):
+        try:
+            sd.stop()
+        except Exception:
+            pass
+        proc = self._active_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        self._active_proc = None
+
+    def speak(self, text: str, voice: str, stop_event: threading.Event):
+        spoken = clean_speech_text(text)
+        if not spoken or stop_event.is_set():
+            return
+
+        if self._speak_edge_tts(spoken, voice, stop_event):
+            return
+
+        if not stop_event.is_set() and sys.platform == "win32":
+            self._speak_windows_sapi(spoken, stop_event)
+
+    def _speak_edge_tts(self, text: str, voice: str, stop_event: threading.Event) -> bool:
+        async def _synthesize() -> bytes:
+            comm = edge_tts.Communicate(text=text, voice=voice)
+            chunks: list[bytes] = []
+            async for chunk in comm.stream():
+                if stop_event.is_set():
+                    return b""
+                if chunk.get("type") == "audio":
+                    data = chunk.get("data")
+                    if isinstance(data, bytes):
+                        chunks.append(data)
+            return b"".join(chunks)
+
+        try:
+            mp3_bytes = asyncio.run(_synthesize())
+            if not mp3_bytes or stop_event.is_set():
+                return bool(stop_event.is_set())
+
+            audio, sample_rate = self._decode_mp3(mp3_bytes)
+            if audio.size == 0 or stop_event.is_set():
+                return True
+
+            sd.play(audio, samplerate=sample_rate, blocking=False)
+            duration = len(audio) / float(sample_rate)
+            deadline = time.monotonic() + duration + 0.12
+            while time.monotonic() < deadline:
+                if stop_event.is_set():
+                    sd.stop()
+                    return True
+                time.sleep(0.05)
+            return True
+        except Exception as e:
+            print(f"[TTS] edge-tts unavailable ({e}); using offline Windows voice.")
+            return False
+
+    @staticmethod
+    def _decode_mp3(mp3_bytes: bytes) -> tuple[np.ndarray, int]:
+        buf = io.BytesIO(mp3_bytes)
+        with av.open(buf, mode="r", format="mp3") as container:
+            stream = container.streams.audio[0]
+            sample_rate = stream.rate or 24000
+            resampler = av.AudioResampler(format="flt", layout="mono", rate=sample_rate)
+            parts: list[np.ndarray] = []
+            for frame in getattr(container, "decode")(audio=0):
+                for out_frame in resampler.resample(frame):
+                    parts.append(out_frame.to_ndarray().reshape(-1))
+            for out_frame in resampler.resample(None):
+                parts.append(out_frame.to_ndarray().reshape(-1))
+        if not parts:
+            return np.zeros(0, dtype=np.float32), sample_rate
+        return np.concatenate(parts).astype(np.float32), sample_rate
+
+    def _speak_windows_sapi(self, text: str, stop_event: threading.Event):
+        safe_text = text.replace("'", "''")
+        ps_cmd = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            f"$s.Speak('{safe_text}')"
+        )
+        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            self._active_proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-Command", ps_cmd],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creation_flags,
+            )
+            while self._active_proc.poll() is None:
+                if stop_event.is_set():
+                    self._active_proc.terminate()
+                    break
+                time.sleep(0.05)
+        except Exception as e:
+            print(f"[TTS] Offline speech failed: {e}")
+        finally:
+            self._active_proc = None
+
+
+# ---------------------------------------------------------------------------
+# Local Windows OS Tools
+# ---------------------------------------------------------------------------
+
+
+def get_active_window_title() -> str:
+    if sys.platform != "win32":
+        return "Unknown"
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return "Desktop"
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return "Desktop"
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        return buf.value.strip() or "Desktop"
+    except Exception:
+        return "Unknown"
+
+
+def launch_target(target: str) -> bool:
+    """Launches URLs, Windows apps, or Start Menu shortcuts directly without Win+R."""
+    clean = target.strip().strip('"')
+    if not clean:
+        return False
+
+    low = clean.lower()
+    mapped = APP_ALIASES.get(low, clean)
+
+    if mapped.lower().startswith(("http://", "https://")):
+        webbrowser.open(mapped)
+        return True
+
+    if mapped.lower().endswith(".exe") or ":" in mapped:
+        try:
+            os.startfile(mapped)
+            return True
+        except OSError:
+            pass
+
+    start_dirs = [
+        Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        for base in (os.getenv("APPDATA"), os.getenv("PROGRAMDATA"))
+        if base
+    ]
+    terms = {low, mapped.lower()}
+    partial_match: Path | None = None
+
+    for folder in start_dirs:
+        if not folder.is_dir():
+            continue
+        for lnk in folder.rglob("*.lnk"):
+            stem = lnk.stem.lower()
+            if stem.startswith("uninstall"):
+                continue
+            if stem in terms:
+                try:
+                    os.startfile(str(lnk))
+                    return True
+                except OSError:
+                    continue
+            if partial_match is None and any(len(t) >= 3 and t in stem for t in terms):
+                partial_match = lnk
+
+    if partial_match is not None:
+        try:
+            os.startfile(str(partial_match))
+            return True
+        except OSError:
+            pass
+
+    try:
+        os.startfile(mapped)
+        return True
+    except OSError:
+        return False
+
+
+VOLUME_ACTION_ALIASES: dict[str, str] = {
+    "get": "get",
+    "check": "get",
+    "status": "get",
+    "current": "get",
+    "set": "set",
+    "up": "up",
+    "increase": "up",
+    "raise": "up",
+    "louder": "up",
+    "higher": "up",
+    "more": "up",
+    "down": "down",
+    "decrease": "down",
+    "lower": "down",
+    "quieter": "down",
+    "less": "down",
+    "reduce": "down",
+    "mute": "mute",
+    "silence": "mute",
+    "off": "mute",
+    "unmute": "unmute",
+    "on": "unmute",
+}
+
+BRIGHTNESS_ACTION_ALIASES: dict[str, str] = {
+    "get": "get",
+    "check": "get",
+    "status": "get",
+    "current": "get",
+    "set": "set",
+    "up": "up",
+    "increase": "up",
+    "raise": "up",
+    "brighter": "up",
+    "higher": "up",
+    "more": "up",
+    "down": "down",
+    "decrease": "down",
+    "lower": "down",
+    "dim": "down",
+    "dimmer": "down",
+    "less": "down",
+    "reduce": "down",
+    "max": "max",
+    "full": "max",
+    "min": "min",
+    "minimum": "min",
+}
+
+
+def _send_win_vk(vk_code: int, taps: int = 1) -> None:
+    """Sends native Windows hardware media keys (shows the Windows volume bar)."""
+    if sys.platform != "win32":
+        return
+    user32 = ctypes.windll.user32
+    key_ext = 0x0001
+    key_up = 0x0002
+    for _ in range(max(1, taps)):
+        user32.keybd_event(vk_code, 0, key_ext, 0)
+        user32.keybd_event(vk_code, 0, key_ext | key_up, 0)
+        time.sleep(0.02)
+
+
+def _run_with_pycaw(action_fn):
+    import comtypes
+    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+
+    did_init = False
+    try:
+        comtypes.CoInitialize()
+        did_init = True
+    except OSError:
+        # COM already initialized on this thread in another apartment mode
+        pass
+
+    try:
+        device = AudioUtilities.GetSpeakers()
+        if device is None:
+            raise RuntimeError("No default audio output device found.")
+        vol = getattr(device, "EndpointVolume", None)
+        if vol is None:
+            raw_dev = getattr(device, "_dev", device)
+            activate = getattr(raw_dev, "Activate", None)
+            if activate is None:
+                raise RuntimeError("Audio device does not expose EndpointVolume.")
+            interface = activate(IAudioEndpointVolume._iid_, comtypes.CLSCTX_ALL, None)
+            vol = ctypes.cast(interface, ctypes.POINTER(IAudioEndpointVolume))
+        return action_fn(vol)
+    finally:
+        if did_init:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
+
+
+def os_control_volume(action: str, level: int = -1, dry_run: bool = False) -> str:
+    act = VOLUME_ACTION_ALIASES.get(action.strip().lower(), "")
+    if not act:
+        return f"Unknown volume action '{action}'."
+    if dry_run and act != "get":
+        return f"Dry-run preview: would change volume ({act}, level={level})."
+
+    try:
+        def _apply(vol) -> str:
+            cur = int(round(float(vol.GetMasterVolumeLevelScalar()) * 100))
+            muted = bool(vol.GetMute())
+            if act == "get":
+                return f"Volume is {cur}% ({'muted' if muted else 'unmuted'})."
+            if act == "mute":
+                vol.SetMute(1, None)
+                return "System volume muted."
+            if act == "unmute":
+                vol.SetMute(0, None)
+                return f"System volume unmuted at {cur}%."
+            if act == "set":
+                target = max(0, min(100, int(level)))
+                vol.SetMute(0, None)
+                vol.SetMasterVolumeLevelScalar(target / 100.0, None)
+                return f"Volume set to {target}%."
+            if act == "up":
+                step = 15 if level <= 0 else min(50, int(level))
+                target = min(100, cur + step)
+                vol.SetMute(0, None)
+                vol.SetMasterVolumeLevelScalar(target / 100.0, None)
+                return f"Volume raised to {target}%."
+            if act == "down":
+                step = 15 if level <= 0 else min(50, int(level))
+                target = max(0, cur - step)
+                vol.SetMasterVolumeLevelScalar(target / 100.0, None)
+                return f"Volume lowered to {target}%."
+            return f"Unknown volume action '{action}'."
+
+        return _run_with_pycaw(_apply)
+    except Exception as e:
+        print(f"[VOLUME] pycaw fallback triggered: {e}")
+        taps = max(1, (16 if level <= 0 else min(50, int(level))) // 2)
+        if act == "up":
+            _send_win_vk(0xAF, taps=taps)
+            return "Increased system volume."
+        if act == "down":
+            _send_win_vk(0xAE, taps=taps)
+            return "Decreased system volume."
+        if act in ("mute", "unmute"):
+            _send_win_vk(0xAD, taps=1)
+            return "Toggled system mute."
+        return f"Volume control error: {e}"
+
+
+def _run_hidden_ps(cmd: str) -> tuple[int, str, str]:
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", cmd],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        creationflags=creation_flags,
+    )
+    return res.returncode, res.stdout.strip(), res.stderr.strip()
+
+
+def os_control_brightness(action: str, level: int = -1, dry_run: bool = False) -> str:
+    act = BRIGHTNESS_ACTION_ALIASES.get(action.strip().lower(), "")
+    if not act:
+        return f"Unknown brightness action '{action}'."
+    if dry_run and act != "get":
+        return f"Dry-run preview: would change brightness ({act}, level={level})."
+    if sys.platform != "win32":
+        return "Brightness control is only supported on Windows."
+
+    try:
+        code, out, err = _run_hidden_ps(
+            "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | "
+            "Select-Object -First 1).CurrentBrightness"
+        )
+        first_line = out.splitlines()[0].strip() if out else ""
+        if code != 0 or not first_line.isdigit():
+            detail = err.splitlines()[0] if err else "display does not expose WMI brightness"
+            return f"Could not read brightness ({detail})."
+
+        cur = int(first_line)
+        if act == "get":
+            return f"Screen brightness is {cur}%."
+        if act == "set":
+            target = max(0, min(100, int(level)))
+        elif act == "up":
+            step = 15 if level <= 0 else min(50, int(level))
+            target = min(100, cur + step)
+        elif act == "down":
+            step = 15 if level <= 0 else min(50, int(level))
+            target = max(5, cur - step)
+        elif act == "max":
+            target = 100
+        elif act == "min":
+            target = 10
+        else:
+            return f"Unknown brightness action '{action}'."
+
+        set_cmd = (
+            "Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | "
+            "Invoke-CimMethod -MethodName WmiSetBrightness "
+            f"-Arguments @{{Timeout=[uint32]1; Brightness=[byte]{target}}} | Out-Null"
+        )
+        set_code, _set_out, set_err = _run_hidden_ps(set_cmd)
+        if set_code != 0:
+            return f"Could not change brightness: {set_err or 'WMI error'}"
+        return f"Screen brightness set to {target}%."
+    except Exception as e:
+        return f"Brightness control error: {e}"
+
+    try:
+        def _apply(vol) -> str:
+            cur = int(round(float(vol.GetMasterVolumeLevelScalar()) * 100))
+            muted = bool(vol.GetMute())
+            if act == "get":
+                return f"Volume is {cur}% ({'muted' if muted else 'unmuted'})."
+            if act == "mute":
+                vol.SetMute(1, None)
+                return "System volume muted."
+            if act == "unmute":
+                vol.SetMute(0, None)
+                return f"System volume unmuted at {cur}%."
+            if act == "set":
+                target = max(0, min(100, int(level)))
+                vol.SetMute(0, None)
+                vol.SetMasterVolumeLevelScalar(target / 100.0, None)
+                return f"Volume set to {target}%."
+            if act == "up":
+                step = 10 if level <= 0 else min(50, int(level))
+                target = min(100, cur + step)
+                vol.SetMute(0, None)
+                vol.SetMasterVolumeLevelScalar(target / 100.0, None)
+                return f"Volume raised to {target}%."
+            if act == "down":
+                step = 10 if level <= 0 else min(50, int(level))
+                target = max(0, cur - step)
+                vol.SetMasterVolumeLevelScalar(target / 100.0, None)
+                return f"Volume lowered to {target}%."
+            return f"Unknown volume action '{act}'."
+
+        return _run_with_pycaw(_apply)
+    except Exception as e:
+        pg = get_pyautogui()
+        if act == "up":
+            for _ in range(5):
+                pg.press("volumeup")
+            return "Increased volume using media keys."
+        if act == "down":
+            for _ in range(5):
+                pg.press("volumedown")
+            return "Decreased volume using media keys."
+        if act in ("mute", "unmute"):
+            pg.press("volumemute")
+            return "Toggled mute using media key."
+        return f"Volume control error: {e}"
+
+
+def os_control_media(action: str, dry_run: bool = False) -> str:
+    key_map = {
+        "play": "playpause",
+        "pause": "playpause",
+        "play_pause": "playpause",
+        "next": "nexttrack",
+        "previous": "prevtrack",
+        "stop": "stop",
+    }
+    act = action.strip().lower()
+    key = key_map.get(act)
+    if not key:
+        return f"Unsupported media action '{act}'. Use play_pause, next, previous, or stop."
+    if dry_run:
+        return f"Dry-run preview: would trigger media '{act}'."
+    get_pyautogui().press(key)
+    return f"Triggered media {act}."
+
+
+def os_get_system_status() -> dict:
+    cpu = psutil.cpu_percent(interval=0.2)
+    mem = psutil.virtual_memory()
+    bat = psutil.sensors_battery()
+    battery_info = (
+        f"{int(round(bat.percent))}% ({'charging' if bat.power_plugged else 'on battery'})"
+        if bat is not None
+        else "No battery detected"
+    )
+    now = datetime.datetime.now()
+    return {
+        "time": now.strftime("%I:%M %p"),
+        "date": now.strftime("%A, %B %d, %Y"),
+        "battery": battery_info,
+        "cpu_percent": f"{cpu:.0f}%",
+        "ram_used": f"{mem.percent:.0f}% ({mem.used / (1024**3):.1f} / {mem.total / (1024**3):.1f} GB)",
+        "active_window": get_active_window_title(),
+    }
+
+
+def os_clipboard(action: str, text: str = "", dry_run: bool = False) -> str:
+    act = action.strip().lower()
+    try:
+        if act == "read":
+            content = pyperclip.paste()
+            if not content:
+                return "Clipboard is empty."
+            return content[:1500]
+        if act == "write":
+            if dry_run:
+                return f"Dry-run preview: would copy {text[:80]!r} to clipboard."
+            pyperclip.copy(text)
+            return "Copied text to clipboard."
+        return f"Unknown clipboard action '{act}'. Use read or write."
+    except Exception as e:
+        return f"Clipboard error: {e}"
+
+
+def os_search_files(query: str, folder: str = "all") -> list[str]:
+    needle = query.strip().lower()
+    if not needle:
+        return []
+
+    home = Path.home()
+    folder_map = {
+        "desktop": [home / "Desktop", home / "OneDrive" / "Desktop"],
+        "documents": [home / "Documents", home / "OneDrive" / "Documents"],
+        "downloads": [home / "Downloads"],
+        "all": [
+            home / "Desktop",
+            home / "OneDrive" / "Desktop",
+            home / "Documents",
+            home / "OneDrive" / "Documents",
+            home / "Downloads",
+        ],
+    }
+    roots = [p for p in folder_map.get(folder.strip().lower(), folder_map["all"]) if p.is_dir()]
+    skip_dirs = {".git", ".venv", "venv", "node_modules", "__pycache__", "build", "dist", "AppData"}
+
+    matches: list[str] = []
+    seen: set[str] = set()
+    deadline = time.monotonic() + 2.5
+
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            if time.monotonic() > deadline or len(matches) >= 10:
+                return matches
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs and not d.startswith(".")]
+            for name in filenames:
+                if needle in name.lower():
+                    full = str(Path(dirpath) / name)
+                    if full not in seen:
+                        seen.add(full)
+                        matches.append(full)
+                        if len(matches) >= 10:
+                            return matches
+    return matches
+
+
+class ScreenWatcher:
+    """Thread-safe screen capture with JPEG compression."""
+
+    def __init__(self, target_size=(1280, 720)):
+        self.target_size = target_size
+
+    def capture_jpeg(self) -> bytes:
+        with mss.MSS() as sct:
+            monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+            raw = sct.grab(monitor)
+        img = Image.frombytes("RGB", raw.size, raw.rgb)
+        img = img.resize(self.target_size, Image.Resampling.BILINEAR)
+
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=75)
+        return buf.getvalue()
+
+
+def norm_to_screen(x_norm: float, y_norm: float) -> tuple[int, int]:
+    pg = get_pyautogui()
+    sw, sh = pg.size()
+    x = max(1, min(sw - 2, int((x_norm / 1000.0) * sw)))
+    y = max(1, min(sh - 2, int((y_norm / 1000.0) * sh)))
+    return x, y
+
+
+# ---------------------------------------------------------------------------
+# Gemini Tool Declarations (Schema-Only Functions for Native Function Calling)
+# ---------------------------------------------------------------------------
+
+
+def open_app_or_url(target: str) -> str:
+    """Open a Windows app, local file/folder path, or website URL directly without Win+R.
+
+    Args:
+        target: App name (e.g. 'notepad', 'chrome', 'vs code', 'settings'), file path, or URL (e.g. 'https://youtube.com').
+    """
+    return target
+
+
+def control_volume(action: str, level: int = -1) -> str:
+    """Read or change Windows system master volume.
+
+    Args:
+        action: One of 'get', 'set', 'up', 'down', 'mute', or 'unmute'.
+        level: Volume percentage (0 to 100) for 'set', or step size for 'up'/'down'. Pass -1 if unused.
+    """
+    return action
+
+def control_brightness(action: str, level: int = -1) -> str:
+        """Read or change the laptop screen brightness on Windows.
+
+        Args:
+            action: One of 'get', 'set', 'up', 'down', 'max', or 'min'.
+            level: Brightness percentage (0 to 100) for 'set', or step size for 'up'/'down'. Pass -1 if unused.
+        """
+        return action
+
+
+def control_media(action: str) -> str:
+    """Control currently playing audio or video media on Windows.
+
+    Args:
+        action: One of 'play_pause', 'next', 'previous', or 'stop'.
+    """
+    return action
+
+
+def get_system_status() -> str:
+    """Get current time, date, battery percentage, CPU usage, RAM usage, and active window title."""
+    return ""
+
+
+def clipboard_tool(action: str, text: str = "") -> str:
+    """Read text from or copy text into the Windows clipboard.
+
+    Args:
+        action: Either 'read' or 'write'.
+        text: The text to copy when action is 'write'.
+    """
+    return action
+
+
+def search_files(query: str, folder: str = "all") -> str:
+    """Search local Windows folders (Desktop, Documents, Downloads) for filenames matching a query.
+
+    Args:
+        query: Partial filename or keyword to search for (e.g. 'resume', '.pdf', 'project').
+        folder: Where to search: 'all', 'desktop', 'documents', or 'downloads'.
+    """
+    return query
+
+
+def web_search(query: str) -> str:
+    """Open a Google web search in the default browser.
+
+    Args:
+        query: The search query to look up.
+    """
+    return query
+
+
+def inspect_screen(focus: str) -> str:
+    """Capture a live screenshot and inspect it visually. Use this to read on-screen text/errors, summarize what is visible, or get normalized 0-1000 coordinates for a button before clicking.
+
+    Args:
+        focus: Exactly what to read, diagnose, summarize, or locate on screen.
+    """
+    return focus
+
+
+def ui_action(
+    action: str,
+    x: int = 0,
+    y: int = 0,
+    text: str = "",
+    keys: str = "",
+    amount: int = 0,
+) -> str:
+    """Perform a direct keyboard or mouse UI action when no dedicated OS tool applies.
+
+    Args:
+        action: One of 'click', 'double_click', 'type', 'press', 'hotkey', or 'scroll'.
+        x: Normalized horizontal coordinate (0 to 1000) for click/double_click.
+        y: Normalized vertical coordinate (0 to 1000) for click/double_click.
+        text: Text to type when action is 'type'.
+        keys: Key name for 'press' (e.g. 'enter') or space-separated keys for 'hotkey' (e.g. 'ctrl w', 'alt tab').
+        amount: Positive scrolls up, negative scrolls down (e.g. -500) when action is 'scroll'.
+    """
+    return action
+
+
+def clear_memory() -> str:
+    """Clear Hypee's recent conversation memory when the user asks to forget or start fresh."""
+    return ""
+
+
+GEMINI_TOOLS = [
+    open_app_or_url,
+    control_volume,
+    control_brightness,
+    control_media,
+    get_system_status,
+    clipboard_tool,
+    search_files,
+    web_search,
+    inspect_screen,
+    ui_action,
+    clear_memory,
+]
 
 
 # ---------------------------------------------------------------------------
@@ -536,6 +1311,9 @@ class WaveformWidget(QWidget):
                 wave = 0.78 + 0.22 * math.sin(self._phase * 1.6 + i * 1.1)
                 half_h = max(2.6, min(10.5, (2.6 + self._smoothed * 8.5) * shape * wave))
                 color = QColor("#FFFFFF")
+            elif self.state == "speaking":
+                half_h = 3.2 + 6.2 * (0.5 + 0.5 * math.sin(self._phase * 1.5 + i * 1.3))
+                color = QColor("#FFFFFF")
             elif self.state in ("thinking", "loading"):
                 half_h = 3.0 + 4.4 * (0.5 + 0.5 * math.sin(self._phase + i * 0.85))
                 color = QColor("#FFFFFF")
@@ -561,6 +1339,7 @@ class SetupDialog(QDialog):
         self,
         config: dict,
         font_family: str,
+        app_icon: QIcon | None = None,
         first_run: bool = False,
         parent: QWidget | None = None,
     ):
@@ -572,13 +1351,22 @@ class SetupDialog(QDialog):
         self._drag_pos: QPoint | None = None
         self.shell: QFrame | None = None
 
+        self.setWindowTitle("Hypee Setup")
+        if app_icon is not None and not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.Dialog
             | Qt.WindowType.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFixedWidth(486)
+        self.setFixedWidth(494)
+
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            max_h = max(540, screen.availableGeometry().height() - 48)
+            self.setMaximumHeight(min(780, max_h))
 
         self._build_ui()
 
@@ -608,13 +1396,13 @@ class SetupDialog(QDialog):
         )
         outer.addWidget(self.shell)
 
-        root = QVBoxLayout(self.shell)
-        root.setContentsMargins(22, 18, 22, 20)
-        root.setSpacing(0)
+        shell_layout = QVBoxLayout(self.shell)
+        shell_layout.setContentsMargins(22, 18, 22, 18)
+        shell_layout.setSpacing(0)
 
-        # --- Header ---
+        # --- Fixed Header ---
         header = QHBoxLayout()
-        header.setContentsMargins(0, 0, 0, 10)
+        header.setContentsMargins(0, 0, 0, 8)
 
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
@@ -626,7 +1414,7 @@ class SetupDialog(QDialog):
         sub_text = (
             "Add your Gemini API key to get started. Saved locally on your PC."
             if self.first_run
-            else "Voice, model, and execution preferences"
+            else "Voice, model, replies, and execution preferences"
         )
         subtitle = QLabel(sub_text)
         subtitle.setFont(make_crisp_font(self.font_family, 13, spacing=0.7))
@@ -638,7 +1426,35 @@ class SetupDialog(QDialog):
         close_btn = IconButton("close", size=28)
         close_btn.clicked.connect(self.reject)
         header.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignTop)
-        root.addLayout(header)
+        shell_layout.addLayout(header)
+
+        # --- Scrollable Body (keeps footer reachable on compact laptop screens) ---
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet(
+            """
+            QScrollArea { background: transparent; border: none; }
+            QScrollArea > QWidget > QWidget { background: transparent; }
+            QScrollBar:vertical {
+                background: transparent;
+                width: 6px;
+                margin: 2px 0px;
+            }
+            QScrollBar::handle:vertical {
+                background: rgba(255, 255, 255, 0.18);
+                border-radius: 3px;
+                min-height: 24px;
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+            """
+        )
+
+        body = QWidget()
+        root = QVBoxLayout(body)
+        root.setContentsMargins(0, 0, 4, 4)
+        root.setSpacing(0)
 
         # --- Section 1: API Key ---
         root.addWidget(self._section_label("API CONNECTION"))
@@ -675,6 +1491,7 @@ class SetupDialog(QDialog):
         key_row = QHBoxLayout()
         key_row.setSpacing(8)
         self.key_input = QLineEdit(self.config.get("api_key", ""))
+        self.key_input.setPlaceholderText("AIzaSy...")
         self.key_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.key_input.setFixedHeight(34)
         self.key_input.setStyleSheet(
@@ -723,8 +1540,8 @@ class SetupDialog(QDialog):
         key_lay.addWidget(self.error_label)
         root.addWidget(key_card)
 
-        # --- Section 2: Voice & Listening ---
-        root.addWidget(self._section_label("VOICE & LISTENING"))
+        # --- Section 2: Voice & Replies ---
+        root.addWidget(self._section_label("VOICE & REPLIES"))
         voice_card, voice_lay = self._card()
 
         self.listen_combo = GlassComboBox(
@@ -765,6 +1582,13 @@ class SetupDialog(QDialog):
             """
         )
 
+        self.voice_toggle = GlassToggle(checked=bool(self.config.get("voice_replies", True)))
+        self.tts_combo = GlassComboBox(
+            list(TTS_VOICES.values()),
+            TTS_VOICES[self.config.get("tts_voice", "en-US-AndrewNeural")],
+            self.font_family,
+        )
+
         self._add_row(voice_lay, "Input Mode", self.listen_combo)
         voice_lay.addWidget(self._divider())
         self._add_row(voice_lay, "Mic Sensitivity", self.sens_combo)
@@ -772,24 +1596,29 @@ class SetupDialog(QDialog):
         self._add_row(voice_lay, "Push-to-Talk Key", self.ptt_combo)
         voice_lay.addWidget(self._divider())
         self._add_row(voice_lay, "Wake Word", self.wake_input)
+        voice_lay.addWidget(self._divider())
+        self._add_row(voice_lay, "Voice Replies (TTS)", self.voice_toggle)
+        voice_lay.addWidget(self._divider())
+        self._add_row(voice_lay, "Assistant Voice", self.tts_combo)
         root.addWidget(voice_card)
 
         # --- Section 3: Models ---
         root.addWidget(self._section_label("MODELS"))
         model_card, model_lay = self._card()
 
-        self.gemini_combo = GlassComboBox(
-            list(GEMINI_MODELS),
-            self.config.get("gemini_model", GEMINI_MODELS[0]),
-            self.font_family,
-        )
+        saved_gemini = str(self.config.get("gemini_model", GEMINI_MODELS[0]))
+        gemini_options: list[str] = [str(m) for m in GEMINI_MODELS]
+        if saved_gemini and saved_gemini not in gemini_options:
+            gemini_options.insert(0, saved_gemini)
+
+        self.gemini_combo = GlassComboBox(gemini_options, saved_gemini, self.font_family)
         self.whisper_combo = GlassComboBox(
             list(WHISPER_MODELS),
             self.config.get("whisper_model", WHISPER_MODELS[0]),
             self.font_family,
         )
 
-        self._add_row(model_lay, "Vision Planner", self.gemini_combo)
+        self._add_row(model_lay, "Assistant Brain", self.gemini_combo)
         model_lay.addWidget(self._divider())
         self._add_row(model_lay, "Local Speech (Whisper)", self.whisper_combo)
         root.addWidget(model_card)
@@ -804,21 +1633,24 @@ class SetupDialog(QDialog):
         dry_title = QLabel("Dry-Run Mode")
         dry_title.setFont(make_crisp_font(self.font_family, 15, spacing=0.7))
         dry_title.setStyleSheet(f"color: {TEXT_PRIMARY}; background: transparent;")
-        dry_sub = QLabel("Preview planned commands without clicking or typing")
+        dry_sub = QLabel("Preview tool actions without modifying apps, volume, or clicking")
         dry_sub.setFont(make_crisp_font(self.font_family, 12, spacing=0.6))
         dry_sub.setStyleSheet(f"color: {TEXT_MUTED}; background: transparent;")
         dry_text.addWidget(dry_title)
         dry_text.addWidget(dry_sub)
         dry_row.addLayout(dry_text, 1)
 
-        self.dry_toggle = GlassToggle(checked=bool(self.config.get("dry_run", True)))
+        self.dry_toggle = GlassToggle(checked=bool(self.config.get("dry_run", False)))
         dry_row.addWidget(self.dry_toggle)
         safety_lay.addLayout(dry_row)
         root.addWidget(safety_card)
 
-        # --- Footer Buttons ---
+        scroll.setWidget(body)
+        shell_layout.addWidget(scroll, 1)
+
+        # --- Fixed Footer Buttons ---
         footer = QHBoxLayout()
-        footer.setContentsMargins(0, 18, 0, 0)
+        footer.setContentsMargins(0, 14, 0, 0)
         footer.setSpacing(10)
         footer.addStretch()
 
@@ -868,7 +1700,7 @@ class SetupDialog(QDialog):
         )
         save_btn.clicked.connect(self._save)
         footer.addWidget(save_btn)
-        root.addLayout(footer)
+        shell_layout.addLayout(footer)
 
     def _section_label(self, text: str) -> QLabel:
         lbl = QLabel(text)
@@ -876,7 +1708,7 @@ class SetupDialog(QDialog):
         lbl.setStyleSheet(
             f"""
             color: {TEXT_MUTED};
-            margin-top: 11px;
+            margin-top: 10px;
             margin-bottom: 4px;
             margin-left: 2px;
             background: transparent;
@@ -940,6 +1772,8 @@ class SetupDialog(QDialog):
             "mic_sensitivity": LABEL_TO_SENSITIVITY.get(self.sens_combo.currentText(), "medium"),
             "wake_word": self.wake_input.text().strip().lower(),
             "ptt_key": LABEL_TO_PTT.get(self.ptt_combo.currentText(), "ctrl_r"),
+            "voice_replies": self.voice_toggle.isChecked(),
+            "tts_voice": LABEL_TO_TTS_VOICE.get(self.tts_combo.currentText(), "en-US-AndrewNeural"),
             "gemini_model": self.gemini_combo.currentText().strip() or GEMINI_MODELS[0],
             "whisper_model": self.whisper_combo.currentText().strip() or WHISPER_MODELS[0],
             "dry_run": self.dry_toggle.isChecked(),
@@ -977,15 +1811,19 @@ class FloatingHUD(QWidget):
     PILL_H = 58
     PAD = 12
 
-    def __init__(self, font_family: str, on_toggle_mute, on_setup, on_close):
+    def __init__(self, font_family: str, app_icon: QIcon, on_toggle_mute, on_setup, on_close):
         super().__init__()
         self.font_family = font_family
         self.on_toggle_mute = on_toggle_mute
         self.on_setup = on_setup
         self.on_close = on_close
         self._drag_pos: QPoint | None = None
+        self._closing = False
 
         self.setWindowTitle("Hypee")
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
+
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -1046,7 +1884,7 @@ class FloatingHUD(QWidget):
         btn_row.addWidget(self.setup_btn)
 
         self.close_btn = IconButton("close", size=30)
-        self.close_btn.clicked.connect(self._handle_close)
+        self.close_btn.clicked.connect(self.close)
         btn_row.addWidget(self.close_btn)
 
         row.addLayout(btn_row)
@@ -1073,6 +1911,8 @@ class FloatingHUD(QWidget):
         self.waveform.live_rms = rms
 
     def apply_status(self, state: str, title: str, sub: str, muted: object):
+        if self._closing:
+            return
         self.waveform.state = state
         fm_title = QFontMetrics(self.title_lbl.font())
         fm_sub = QFontMetrics(self.sub_lbl.font())
@@ -1081,10 +1921,17 @@ class FloatingHUD(QWidget):
         if muted is not None:
             self.mic_btn.set_muted(bool(muted))
 
-    def _handle_close(self):
+    def _shutdown_once(self):
+        if self._closing:
+            return
+        self._closing = True
         self._anim_timer.stop()
         self.on_close()
-        self.close()
+
+    def closeEvent(self, event):
+        """Ensures closing from the pill X, taskbar preview, or Alt+F4 exits completely."""
+        self._shutdown_once()
+        event.accept()
         QApplication.quit()
 
     def mousePressEvent(self, event):
@@ -1100,134 +1947,24 @@ class FloatingHUD(QWidget):
 
 
 # ---------------------------------------------------------------------------
-# Screen Capture & Action Executor
-# ---------------------------------------------------------------------------
-
-
-class ScreenWatcher:
-    """Thread-safe screen capture with JPEG compression."""
-
-    def __init__(self, target_size=(1024, 576)):
-        self.target_size = target_size
-
-    def capture_jpeg(self) -> bytes:
-        with mss.MSS() as sct:
-            monitor = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-            raw = sct.grab(monitor)
-        img = Image.frombytes("RGB", raw.size, raw.rgb)
-        img = img.resize(self.target_size, Image.Resampling.BILINEAR)
-
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=72)
-        return buf.getvalue()
-
-
-def norm_to_screen(x_norm: float, y_norm: float) -> tuple[int, int]:
-    pg = get_pyautogui()
-    sw, sh = pg.size()
-    x = max(1, min(sw - 2, int((x_norm / 1000.0) * sw)))
-    y = max(1, min(sh - 2, int((y_norm / 1000.0) * sh)))
-    return x, y
-
-
-def execute_line(line: str, dry_run: bool, on_status) -> tuple[str, bool]:
-    line = line.strip()
-    if not line or line.startswith("```"):
-        return "continue", False
-
-    cmd, _, arg = line.partition(" ")
-    cmd = cmd.lower().strip()
-    arg = arg.strip()
-
-    if cmd == "done":
-        print("[AGENT] Goal marked complete.")
-        return "done", False
-
-    pg = get_pyautogui()
-    prefix = "Preview" if dry_run else "Running"
-
-    try:
-        if cmd in ("click", "double_click"):
-            parts = arg.replace(",", " ").split()
-            if len(parts) < 2:
-                return "continue", False
-            x_norm, y_norm = float(parts[0]), float(parts[1])
-            if not (0 <= x_norm <= 1000 and 0 <= y_norm <= 1000):
-                return "continue", False
-            x, y = norm_to_screen(x_norm, y_norm)
-            msg = f"{prefix}: {cmd} ({x}, {y})"
-            print(f"[{prefix.upper()}] {cmd} ({x}, {y})")
-            on_status(msg)
-            if not dry_run:
-                pg.doubleClick(x, y) if cmd == "double_click" else pg.click(x, y)
-            return "continue", True
-
-        elif cmd == "type":
-            text = arg.strip('"')
-            if any(bad in text.lower() for bad in BLOCKED_SUBSTRINGS):
-                print(f"[BLOCKED] Unsafe text: {text!r}")
-                on_status("Blocked unsafe command")
-                return "done", False
-            msg = f"{prefix}: type {text!r}"
-            print(f"[{prefix.upper()}] type {text!r}")
-            on_status(msg)
-            if not dry_run:
-                pg.write(text, interval=0.015)
-            return "continue", True
-
-        elif cmd == "press":
-            key = arg.lower()
-            msg = f"{prefix}: press {key}"
-            print(f"[{prefix.upper()}] press {key}")
-            on_status(msg)
-            if not dry_run:
-                pg.press(key)
-            return "continue", True
-
-        elif cmd == "hotkey":
-            keys = [k.lower() for k in arg.replace("+", " ").split()]
-            msg = f"{prefix}: {' + '.join(keys)}"
-            print(f"[{prefix.upper()}] hotkey {'+'.join(keys)}")
-            on_status(msg)
-            if not dry_run and keys:
-                pg.hotkey(*keys)
-            return "continue", True
-
-        elif cmd == "scroll":
-            amount = int(float(arg))
-            msg = f"{prefix}: scroll {amount}"
-            print(f"[{prefix.upper()}] scroll {amount}")
-            on_status(msg)
-            if not dry_run:
-                pg.scroll(amount)
-            return "continue", True
-
-        elif cmd == "wait":
-            secs = min(5.0, max(0.1, float(arg)))
-            msg = f"{prefix}: wait {secs}s"
-            print(f"[{prefix.upper()}] wait {secs}s")
-            on_status(msg)
-            if not dry_run:
-                time.sleep(secs)
-            return "continue", False
-    except Exception as e:
-        print(f"[WARN] Skipped line {line!r}: {e}")
-
-    return "continue", False
-
-
-# ---------------------------------------------------------------------------
-# Main Voice & Agent Controller
+# Main Voice, Memory & Native Function-Calling Controller
 # ---------------------------------------------------------------------------
 
 
 class HypeeApp:
-    def __init__(self, config: dict, font_family: str):
+    def __init__(self, config: dict, font_family: str, app_icon: QIcon):
         self.config = config.copy()
         self.font_family = font_family
+        self.app_icon = app_icon
         self.client = genai.Client(api_key=self.config["api_key"])
         self.whisper: WhisperModel | None = None
+        self.watcher = ScreenWatcher()
+        self.speaker = VoiceSpeaker()
 
+        # Rolling 5-turn conversation memory: list of (user_text, assistant_reply)
+        self.memory: deque[tuple[str, str]] = deque(maxlen=5)
+
+        self.shutting_down = False
         self.agent_stop = threading.Event()
         self.agent_busy = threading.Event()
         self.setup_open = False
@@ -1248,6 +1985,7 @@ class HypeeApp:
         self.bridge = UIBridge()
         self.hud = FloatingHUD(
             font_family=self.font_family,
+            app_icon=self.app_icon,
             on_toggle_mute=self.toggle_mute,
             on_setup=self.open_setup,
             on_close=self.shutdown,
@@ -1261,22 +1999,32 @@ class HypeeApp:
         self._start_whisper_load(self.config["whisper_model"])
 
     def shutdown(self):
+        if self.shutting_down:
+            return
+        self.shutting_down = True
+        self.mic_muted = True
         self.agent_stop.set()
-        self.listener.stop()
+        self.speaker.stop()
+        try:
+            self.listener.stop()
+        except Exception:
+            pass
         self._stop_stream()
 
     def _emit_status(self, state: str, title: str, sub: str, muted: bool | None = None):
+        if self.shutting_down:
+            return
         self.bridge.status_changed.emit(state, title, sub, muted)
 
     def _stop_stream(self):
         stream = self.stream
         self.stream = None
         if stream is not None:
-            try:
-                stream.stop()
-                stream.close()
-            except Exception:
-                pass
+            for action in (stream.abort, stream.stop, stream.close):
+                try:
+                    action()
+                except Exception:
+                    pass
         self.in_speech = False
         self.silence_blocks = 0
         self.speech_chunks = []
@@ -1285,7 +2033,7 @@ class HypeeApp:
 
     def _start_hands_free_stream(self):
         self._stop_stream()
-        if self.config["listen_mode"] != "hands_free":
+        if self.shutting_down or self.config["listen_mode"] != "hands_free":
             return
         try:
             self.stream = sd.InputStream(
@@ -1310,6 +2058,8 @@ class HypeeApp:
         try:
             print(f"Loading faster-whisper '{model_name}' (CPU int8)...")
             model = WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=4)
+            if self.shutting_down:
+                return
             self.whisper = model
             if self.config["listen_mode"] == "hands_free":
                 self._start_hands_free_stream()
@@ -1321,7 +2071,7 @@ class HypeeApp:
             self._emit_status("error", "Whisper failed to load", str(e))
 
     def toggle_mute(self):
-        if self.whisper is None or self.agent_busy.is_set():
+        if self.shutting_down or self.whisper is None or self.agent_busy.is_set():
             return
         self.mic_muted = not self.mic_muted
         self.in_speech = False
@@ -1330,7 +2080,7 @@ class HypeeApp:
         self._reset_hud()
 
     def open_setup(self):
-        if self.setup_open or self.ptt_recording or self.agent_busy.is_set():
+        if self.shutting_down or self.setup_open or self.ptt_recording or self.agent_busy.is_set():
             return
 
         self.setup_open = True
@@ -1339,6 +2089,7 @@ class HypeeApp:
             dialog = SetupDialog(
                 self.config,
                 font_family=self.font_family,
+                app_icon=self.app_icon,
                 first_run=False,
                 parent=self.hud,
             )
@@ -1346,6 +2097,9 @@ class HypeeApp:
             updated = dialog.result_config if accepted else None
         finally:
             self.setup_open = False
+
+        if self.shutting_down:
+            return
 
         if not updated:
             if self.config["listen_mode"] == "hands_free" and self.whisper is not None:
@@ -1371,7 +2125,13 @@ class HypeeApp:
         print(f"[CONFIG] Setup saved to {get_config_path()}")
 
     def _hands_free_callback(self, indata, _frames, _time_info, _status):
-        if self.mic_muted or self.setup_open or self.agent_busy.is_set() or self.whisper is None:
+        if (
+            self.shutting_down
+            or self.mic_muted
+            or self.setup_open
+            or self.agent_busy.is_set()
+            or self.whisper is None
+        ):
             self.in_speech = False
             self.silence_blocks = 0
             self.speech_chunks = []
@@ -1411,13 +2171,13 @@ class HypeeApp:
             self.pre_buffer.append(chunk)
 
     def _ptt_audio_callback(self, indata, _frames, _time_info, _status):
-        if self.ptt_recording:
+        if self.ptt_recording and not self.shutting_down:
             chunk = indata[:, 0].copy()
             self.ptt_chunks.append(chunk)
             self.hud.set_level(float(np.sqrt(np.mean(chunk * chunk))))
 
     def _on_press(self, key):
-        if self.setup_open:
+        if self.shutting_down or self.setup_open:
             return
 
         if self.config["listen_mode"] != "push_to_talk" or self.mic_muted:
@@ -1443,7 +2203,7 @@ class HypeeApp:
                 self._emit_status("error", "Microphone error", str(e))
 
     def _on_release(self, key):
-        if self.config["listen_mode"] != "push_to_talk":
+        if self.shutting_down or self.config["listen_mode"] != "push_to_talk":
             return
 
         if key == self.ptt_key and self.ptt_recording:
@@ -1483,10 +2243,14 @@ class HypeeApp:
         return clean
 
     def _transcribe_and_run(self, audio: np.ndarray):
+        if self.shutting_down:
+            self.agent_busy.clear()
+            return
+
         self.agent_stop.clear()
         try:
             whisper = self.whisper
-            if whisper is None:
+            if whisper is None or self.shutting_down:
                 return
 
             peak = float(np.max(np.abs(audio)))
@@ -1503,11 +2267,14 @@ class HypeeApp:
                 without_timestamps=True,
                 condition_on_previous_text=False,
                 initial_prompt=(
-                    "Windows desktop voice commands: open Notepad, Chrome, YouTube, "
-                    "VS Code, Calculator, File Explorer, scroll up, scroll down, "
-                    "close tab, new tab, search, click, type, press enter, Close Hypee, Close."
+                    "Windows desktop voice commands: Hypee, open Notepad, Chrome, YouTube, "
+                    "VS Code, set volume, mute, pause music, next track, battery status, "
+                    "read clipboard, find file, what is on my screen, scroll down."
                 ),
             )
+            if self.shutting_down or self.agent_stop.is_set():
+                return
+
             raw_text = " ".join(seg.text.strip() for seg in segments).strip()
             print(f"[RAW HEARD] {raw_text!r}")
 
@@ -1515,97 +2282,272 @@ class HypeeApp:
             if not goal:
                 return
 
-            print(f"\n[VOICE GOAL] {goal}")
-            self._run_agent(goal)
+            print(f"\n[USER] {goal}")
+            reply = self._run_agent(goal)
+
+            if reply and not self.shutting_down and not self.agent_stop.is_set():
+                print(f"[HYPEE] {reply}")
+                self.memory.append((goal, reply))
+                if self.config.get("voice_replies", True):
+                    self._emit_status("speaking", "Hypee", clean_speech_text(reply))
+                    self.speaker.speak(reply, str(self.config["tts_voice"]), self.agent_stop)
+                else:
+                    self._emit_status("idle", "Hypee", clean_speech_text(reply))
+                    self.agent_stop.wait(2.2)
         except Exception as e:
             print(f"[ERROR] {e}")
-            self._emit_status("error", "Something went wrong", str(e))
-            time.sleep(2.0)
+            if not self.shutting_down:
+                self._emit_status("error", "Something went wrong", str(e))
+                self.agent_stop.wait(2.0)
         finally:
-            time.sleep(0.8)
+            if not self.shutting_down:
+                self.agent_stop.wait(0.55)
             self.pre_buffer.clear()
             self.agent_busy.clear()
-            self._reset_hud()
+            if not self.shutting_down:
+                self._reset_hud()
 
-    def _run_agent(self, goal: str):
-        watcher = ScreenWatcher()
-        history: list[str] = []
+    @staticmethod
+    def _extract_response_text(response) -> str:
+        """Reads final assistant text while skipping internal thought parts."""
+        parts_text: list[str] = []
+        candidates = getattr(response, "candidates", None) or []
+        if candidates and getattr(candidates[0], "content", None):
+            for part in getattr(candidates[0].content, "parts", None) or []:
+                if getattr(part, "thought", False):
+                    continue
+                if getattr(part, "text", None):
+                    parts_text.append(part.text)
+        joined = " ".join(t.strip() for t in parts_text if t.strip()).strip()
+        if joined:
+            return joined
+        return (getattr(response, "text", None) or "").strip()
+
+    @staticmethod
+    def _make_function_response_part(fc, payload: dict) -> types.Part:
+        fc_id = getattr(fc, "id", None)
+        if fc_id:
+            try:
+                return types.Part.from_function_response(name=fc.name, response=payload, id=fc_id)
+            except TypeError:
+                pass
+        return types.Part.from_function_response(name=fc.name, response=payload)
+
+    def _inspect_screen_tool(self, focus: str) -> str:
+        self._emit_status("thinking", "Looking at screen...", focus)
+        jpeg_bytes = self.watcher.capture_jpeg()
+        if self.shutting_down or self.agent_stop.is_set():
+            return "Cancelled."
+
+        vision_model = str(self.config["gemini_model"])
+        v_kwargs: dict = {"temperature": 0.0}
+        if "2.5" in vision_model and "flash" in vision_model.lower():
+            v_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+
+        vision_prompt = (
+            f"Analyze this Windows screenshot for: {focus}\n"
+            "Be concise and accurate. If locating clickable buttons or fields, provide their "
+            "center coordinates on a 0-1000 normalized grid (0,0 top-left; 1000,1000 bottom-right)."
+        )
+        resp = self.client.models.generate_content(
+            model=vision_model,
+            contents=[
+                vision_prompt,
+                types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+            ],
+            config=types.GenerateContentConfig(**v_kwargs),
+        )
+        return self._extract_response_text(resp) or "Could not read screen content."
+
+    def _run_ui_action_tool(self, args: dict, dry_run: bool) -> str:
+        action = str(args.get("action", "")).strip().lower()
+        prefix = "Dry-run preview" if dry_run else "Executed"
+
+        if action in ("click", "double_click"):
+            x_norm = float(args.get("x", 0))
+            y_norm = float(args.get("y", 0))
+            if not (0 <= x_norm <= 1000 and 0 <= y_norm <= 1000):
+                return "Invalid coordinates (must be 0-1000)."
+            x, y = norm_to_screen(x_norm, y_norm)
+            if not dry_run and not self.agent_stop.is_set():
+                pg = get_pyautogui()
+                pg.doubleClick(x, y) if action == "double_click" else pg.click(x, y)
+            return f"{prefix}: {action} at ({x}, {y})."
+
+        if action == "type":
+            text = str(args.get("text", ""))
+            if any(bad in text.lower() for bad in BLOCKED_SUBSTRINGS):
+                return "Blocked unsafe text input."
+            if not dry_run and not self.agent_stop.is_set():
+                get_pyautogui().write(text, interval=0.015)
+            return f"{prefix}: typed {text[:60]!r}."
+
+        if action == "press":
+            key = str(args.get("keys", "")).strip().lower()
+            if not key:
+                return "Missing key name."
+            if not dry_run and not self.agent_stop.is_set():
+                get_pyautogui().press(key)
+            return f"{prefix}: pressed {key}."
+
+        if action == "hotkey":
+            raw_keys = str(args.get("keys", ""))
+            keys = [k.lower() for k in raw_keys.replace("+", " ").split() if k.strip()]
+            if not keys:
+                return "Missing hotkey combination."
+            if not dry_run and not self.agent_stop.is_set():
+                get_pyautogui().hotkey(*keys)
+            return f"{prefix}: hotkey {' + '.join(keys)}."
+
+        if action == "scroll":
+            amount = int(float(args.get("amount", 0)))
+            if not dry_run and not self.agent_stop.is_set():
+                get_pyautogui().scroll(amount)
+            return f"{prefix}: scrolled {amount}."
+
+        return f"Unsupported UI action '{action}'."
+
+    def _dispatch_tool(self, name: str, args: dict, dry_run: bool) -> dict:
+        print(f"[TOOL] {name}({args})")
+        try:
+            if name == "open_app_or_url":
+                target = str(args.get("target", "")).strip()
+                if not target or any(bad in target.lower() for bad in BLOCKED_SUBSTRINGS):
+                    return {"error": "Blocked or empty target."}
+                self._emit_status("thinking", f"Opening {target}...", "Direct launch")
+                if dry_run:
+                    return {"result": f"Dry-run preview: would open '{target}'."}
+                ok = launch_target(target)
+                return {"result": f"Opened '{target}'." if ok else f"Could not find '{target}'."}
+
+            if name == "control_volume":
+                action = str(args.get("action", "get"))
+                level = int(float(args.get("level", -1)))
+                self._emit_status("thinking", "Adjusting volume...", action)
+                return {"result": os_control_volume(action, level, dry_run=dry_run)}
+
+            if name == "control_brightness":
+                action = str(args.get("action", "get"))
+                level = int(float(args.get("level", -1)))
+                self._emit_status("thinking", "Adjusting brightness...", action)
+                return {"result": os_control_brightness(action, level, dry_run=dry_run)}
+
+            if name == "control_media":
+                action = str(args.get("action", "play_pause"))
+                self._emit_status("thinking", "Media control...", action)
+                return {"result": os_control_media(action, dry_run=dry_run)}
+
+            if name == "get_system_status":
+                self._emit_status("thinking", "Checking PC stats...", "Reading local sensors")
+                return os_get_system_status()
+
+            if name == "clipboard_tool":
+                action = str(args.get("action", "read"))
+                text = str(args.get("text", ""))
+                self._emit_status("thinking", "Clipboard...", action)
+                return {"result": os_clipboard(action, text, dry_run=dry_run)}
+
+            if name == "search_files":
+                query = str(args.get("query", ""))
+                folder = str(args.get("folder", "all"))
+                self._emit_status("thinking", f"Searching files...", query)
+                files = os_search_files(query, folder)
+                return {"matches": files, "count": len(files)}
+
+            if name == "web_search":
+                query = str(args.get("query", "")).strip()
+                if not query:
+                    return {"error": "Empty search query."}
+                self._emit_status("thinking", "Searching web...", query)
+                if dry_run:
+                    return {"result": f"Dry-run preview: would search Google for '{query}'."}
+                url = f"https://www.google.com/search?q={urllib.parse.quote_plus(query)}"
+                webbrowser.open(url)
+                return {"result": f"Opened Google search for '{query}'."}
+
+            if name == "inspect_screen":
+                focus = str(args.get("focus", "describe the screen"))
+                return {"screen_analysis": self._inspect_screen_tool(focus)}
+
+            if name == "ui_action":
+                act = str(args.get("action", "action"))
+                self._emit_status("thinking", f"UI: {act}...", "Executing")
+                return {"result": self._run_ui_action_tool(args, dry_run=dry_run)}
+
+            if name == "clear_memory":
+                self.memory.clear()
+                return {"result": "Conversation memory cleared."}
+
+            return {"error": f"Unknown tool '{name}'."}
+        except Exception as e:
+            return {"error": str(e)}
+
+    def _run_agent(self, goal: str) -> str:
         dry_run = bool(self.config["dry_run"])
         gemini_model = str(self.config["gemini_model"])
         max_steps = int(self.config.get("max_steps", 6))
-        client = self.client
 
         config_kwargs: dict = {
             "system_instruction": SYSTEM_PROMPT,
-            "temperature": 0.0,
+            "temperature": 0.2,
+            "tools": GEMINI_TOOLS,
+            "automatic_function_calling": types.AutomaticFunctionCallingConfig(disable=True),
         }
-        if "flash" in gemini_model.lower():
+        if "2.5" in gemini_model and "flash" in gemini_model.lower():
             config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
         gen_config = types.GenerateContentConfig(**config_kwargs)
 
-        for step in range(1, max_steps + 1):
-            if self.agent_stop.is_set():
-                break
-
-            self._emit_status("thinking", goal, "Checking screen...")
-            jpeg_bytes = watcher.capture_jpeg()
-
-            recent = "\n".join(history[-10:]) if history else "None yet."
-            prompt = (
-                f"Goal: {goal}\n"
-                f"Recent actions already executed (DO NOT repeat these):\n{recent}\n"
-                "Output ONLY the remaining commands needed, or `done` if the goal is already complete."
+        # Build contents with 5-turn rolling conversation memory + live window context
+        contents: list[types.Content] = []
+        for past_user, past_assistant in self.memory:
+            contents.append(types.Content(role="user", parts=[types.Part.from_text(text=past_user)]))
+            contents.append(
+                types.Content(role="model", parts=[types.Part.from_text(text=past_assistant)])
             )
 
-            print(f"--- Step {step} ---")
-            stream = client.models.generate_content_stream(
+        active_win = get_active_window_title()
+        mode_tag = "DRY-RUN" if dry_run else "LIVE"
+        user_msg = f"[Active Window: {active_win} | Mode: {mode_tag}]\nUser: {goal}"
+        contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_msg)]))
+
+        for _step in range(1, max_steps + 1):
+            if self.shutting_down or self.agent_stop.is_set():
+                return ""
+
+            self._emit_status("thinking", goal, "Thinking...")
+            response = self.client.models.generate_content(
                 model=gemini_model,
-                contents=[
-                    prompt,
-                    types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
-                ],
+                contents=contents,
                 config=gen_config,
             )
 
-            buffer = ""
-            finished = False
-            did_any_action = False
+            if self.shutting_down or self.agent_stop.is_set():
+                return ""
 
-            def update_cmd(cmd_text: str):
-                self._emit_status("thinking", goal, cmd_text)
+            function_calls = getattr(response, "function_calls", None) or []
+            if not function_calls:
+                return self._extract_response_text(response)
 
-            for chunk in stream:
-                if self.agent_stop.is_set():
-                    break
-                if not chunk.text:
-                    continue
-                buffer += chunk.text
-                while "\n" in buffer:
-                    line, buffer = buffer.split("\n", 1)
-                    if line.strip():
-                        history.append(line.strip())
-                        status, acted = execute_line(line, dry_run, update_cmd)
-                        did_any_action = did_any_action or acted
-                        if status == "done":
-                            finished = True
-                            break
-                if finished:
-                    break
+            # Append full model content verbatim to preserve any thought signatures
+            candidates = getattr(response, "candidates", None) or []
+            if candidates and getattr(candidates[0], "content", None):
+                contents.append(candidates[0].content)
 
-            if not finished and not self.agent_stop.is_set() and buffer.strip():
-                history.append(buffer.strip())
-                status, acted = execute_line(buffer, dry_run, update_cmd)
-                did_any_action = did_any_action or acted
-                if status == "done":
-                    finished = True
+            fn_parts: list[types.Part] = []
+            for fc in function_calls:
+                if self.shutting_down or self.agent_stop.is_set():
+                    return ""
+                result = self._dispatch_tool(fc.name, dict(fc.args or {}), dry_run=dry_run)
+                print(f"[TOOL RESULT] {result}")
+                fn_parts.append(self._make_function_response_part(fc, result))
 
-            if finished or dry_run or not did_any_action:
-                break
+            contents.append(types.Content(role="user", parts=fn_parts))
 
-            if not self.agent_stop.is_set():
-                time.sleep(1.1)
+        return "Done."
 
     def _reset_hud(self):
+        if self.shutting_down:
+            return
         mode = "Dry-Run" if self.config["dry_run"] else "Live"
         if self.mic_muted:
             self._emit_status("muted", "Muted", f"{mode} • Click mic to resume", muted=True)
@@ -1625,8 +2567,9 @@ class HypeeApp:
 
 
 if __name__ == "__main__":
-    if sys.platform == "win32":
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Hypee.VoiceAssistant.1")
+    if not ensure_single_instance():
+        print("Hypee is already running.")
+        sys.exit(0)
 
     parser = argparse.ArgumentParser(description="Hypee voice desktop assistant.")
     parser.add_argument("--setup", action="store_true", help="Force the setup dialog on launch")
@@ -1634,11 +2577,18 @@ if __name__ == "__main__":
     parser.add_argument("--live", action="store_true", help="Override saved mode to live for this session")
     args = parser.parse_args()
 
+    if sys.platform == "win32" and not getattr(sys, "frozen", False):
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Hypee.VoiceAssistant.1")
+
     QApplication.setHighDpiScaleFactorRoundingPolicy(
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
     qt_app = QApplication(sys.argv)
     qt_app.setQuitOnLastWindowClosed(False)
+
+    app_icon = load_app_icon()
+    if not app_icon.isNull():
+        qt_app.setWindowIcon(app_icon)
 
     get_pyautogui()
 
@@ -1648,7 +2598,7 @@ if __name__ == "__main__":
     config = load_config()
 
     if args.setup or not config.get("api_key"):
-        setup = SetupDialog(config, font_family=bebas_font, first_run=True)
+        setup = SetupDialog(config, font_family=bebas_font, app_icon=app_icon, first_run=True)
         if setup.exec() != QDialog.DialogCode.Accepted or not setup.result_config:
             sys.exit(0)
         config = setup.result_config
@@ -1658,6 +2608,10 @@ if __name__ == "__main__":
     elif args.live:
         config["dry_run"] = False
 
-    controller = HypeeApp(config, font_family=bebas_font)
+    controller = HypeeApp(config, font_family=bebas_font, app_icon=app_icon)
+    qt_app.aboutToQuit.connect(controller.shutdown)
     controller.start()
-    sys.exit(qt_app.exec())
+
+    exit_code = qt_app.exec()
+    controller.shutdown()
+    os._exit(exit_code)

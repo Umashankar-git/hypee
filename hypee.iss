@@ -1,7 +1,7 @@
 ; Inno Setup Script for Hypee (Windows x64)
 
 #define MyAppName "Hypee"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppExeName "Hypee.exe"
 
 [Setup]
