@@ -1,0 +1,17 @@
+[project]
+name = "Hypee"
+version = "0.1.0"
+description = "Hands-free Windows desktop voice assistant powered by local Whisper and Gemini."
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "faster-whisper",
+    "google-genai",
+    "mss",
+    "numpy",
+    "pillow",
+    "pyautogui",
+    "pynput",
+    "PySide6",
+    "sounddevice",
+]
