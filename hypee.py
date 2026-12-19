@@ -985,10 +985,10 @@ class FloatingHUD(QWidget):
         self.on_close = on_close
         self._drag_pos: QPoint | None = None
 
+        self.setWindowTitle("Hypee")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFixedSize(self.PILL_W + self.PAD * 2, self.PILL_H + self.PAD * 2)
@@ -1625,9 +1625,8 @@ class HypeeApp:
 
 
 if __name__ == "__main__":
-    if not ensure_single_instance():
-        print("Hypee is already running.")
-        sys.exit(0)
+    if sys.platform == "win32":
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Hypee.VoiceAssistant.1")
 
     parser = argparse.ArgumentParser(description="Hypee voice desktop assistant.")
     parser.add_argument("--setup", action="store_true", help="Force the setup dialog on launch")

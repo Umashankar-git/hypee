@@ -2,6 +2,8 @@
 
 A hands-free Windows desktop voice assistant powered by local `faster-whisper` (CPU `int8`) and Gemini vision streaming, with a monochrome frosted-glass PySide6 HUD.
 
+Download (Windows):
+[https://github.com/Umashankar-git/hypee/releases/latest]
 ## Features
 - **Zero-token local voice recognition** using `faster-whisper`
 - **Hands-free & Push-to-Talk modes** with optional wake word
